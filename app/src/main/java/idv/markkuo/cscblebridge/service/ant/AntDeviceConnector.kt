@@ -46,7 +46,7 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
 
     // Opens the search; after a timeout or a lost signal it searches again (for the same
     // sensor once one was found) until stopSearch().
-    private val keeper = SearchKeeper(retryExecutor, RETRY_DELAY_MS) { deviceNumber ->
+    private val keeper: SearchKeeper = SearchKeeper(retryExecutor, RETRY_DELAY_MS) { deviceNumber ->
         Log.d(TAG, "requestAccess(deviceNumber=$deviceNumber)")
         val handle = requestAccess(context, resultReceiver, deviceStateChangedReceiver, deviceNumber)
         AutoCloseable { handle.close() }
@@ -73,7 +73,7 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
         else -> state.name
     }
 
-    private val resultReceiver = AntPluginPcc.IPluginAccessResultReceiver {
+    private val resultReceiver: AntPluginPcc.IPluginAccessResultReceiver<T> = AntPluginPcc.IPluginAccessResultReceiver {
         pcc: T?, requestAccessResult: RequestAccessResult, deviceState: DeviceState ->
         when (requestAccessResult) {
             RequestAccessResult.SUCCESS -> {
