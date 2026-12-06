@@ -37,7 +37,8 @@ class BleServer : BridgeOutput {
     private var server: BluetoothGattServer? = null
     private var timer: Timer? = null
     private var bluetoothLeAdvertiser: BluetoothLeAdvertiser? = null
-    private val servicesToCreate = ArrayList(BleServiceType.serviceTypes)
+    // Refilled on every (re)start: after Bluetooth off/on the GATT services must be created again.
+    private val servicesToCreate = ArrayList<BleServiceType>()
     private val mutex = Semaphore(1)
     // Subscribers, ANT+ data and selection: touched by the ANT+, GATT binder and Timer threads.
     private val store = BleDataStore<BluetoothDevice>()
@@ -82,9 +83,14 @@ class BleServer : BridgeOutput {
 
     private fun startupInternal(context: Context) {
         bluetoothManager = bluetoothManager ?: context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager?
+        server?.close()
         server = bluetoothManager?.openGattServer(context, gattServerCallback)
                 ?: throw UnsupportedOperationException("Bluetooth manager could not be created")
 
+        mutex.acquire()
+        servicesToCreate.clear()
+        servicesToCreate.addAll(BleServiceType.serviceTypes)
+        mutex.release()
 
         createNextService()
 
@@ -137,12 +143,23 @@ class BleServer : BridgeOutput {
     fun stopServer() {
         // Restore the original Bluetooth name before we lose the context.
         restoreOriginalName()
-        this.context?.unregisterReceiver(bluetoothReceiver)
-        server?.close()
+        try {
+            this.context?.unregisterReceiver(bluetoothReceiver)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Bluetooth receiver was not registered")
+        }
+        stopAdvertising()
+        shutdownGatt()
+        context = null
+    }
+
+    /** Bluetooth went off: drop the GATT server and the notify timer, but keep listening for STATE_ON. */
+    private fun shutdownGatt() {
         timer?.cancel()
         timer = null
-
-        context = null
+        server?.close()
+        server = null
+        store.clearSubscribers()
     }
 
     /**
@@ -191,7 +208,12 @@ class BleServer : BridgeOutput {
      */
     private fun stopAdvertising() {
         if (bluetoothLeAdvertiser == null) return
-        bluetoothLeAdvertiser?.stopAdvertising(mAdvertiseCallback)
+        try {
+            bluetoothLeAdvertiser?.stopAdvertising(mAdvertiseCallback)
+        } catch (e: Exception) {
+            // Throws when the adapter is already off.
+            Log.w(TAG, "stopAdvertising failed", e)
+        }
     }
 
     private fun restartAdvertising() {
@@ -286,8 +308,8 @@ class BleServer : BridgeOutput {
                     startupInternal(context)
                 }
                 BluetoothAdapter.STATE_OFF -> {
-                    stopServer()
                     stopAdvertising()
+                    shutdownGatt()
                 }
             }
         }

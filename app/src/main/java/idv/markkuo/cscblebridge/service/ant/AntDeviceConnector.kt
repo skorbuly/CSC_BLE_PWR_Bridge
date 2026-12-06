@@ -12,6 +12,8 @@ import com.dsi.ant.plugins.antplus.pccbase.AntPlusLegacyCommonPcc
 import com.dsi.ant.plugins.antplus.pccbase.PccReleaseHandle
 import idv.markkuo.cscblebridge.service.AntSearch
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 
 abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val context: Context, internal val listener: DeviceManagerListener<Data>) : AntSearch {
 
@@ -23,11 +25,32 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
 
     companion object {
         private const val TAG = "AntDeviceManager"
+        private const val RETRY_DELAY_MS = 5000L
+
+        // One shared daemon thread for the delayed reconnects of all connectors.
+        private val retryExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "ant-reconnect").apply { isDaemon = true }
+        }
+
+        /** Results after which searching again is pointless or would fight another connection. */
+        private val noRetryResults = setOf(
+                RequestAccessResult.SUCCESS,
+                RequestAccessResult.USER_CANCELLED,
+                RequestAccessResult.DEPENDENCY_NOT_INSTALLED,
+                RequestAccessResult.ALREADY_SUBSCRIBED,
+                RequestAccessResult.DEVICE_ALREADY_IN_USE
+        )
     }
 
     private val devices = ConcurrentHashMap<Int, Data>()
 
-    private var releaseHandle: PccReleaseHandle<T>? = null
+    // Opens the search; after a timeout or a lost signal it searches again (for the same
+    // sensor once one was found) until stopSearch().
+    private val keeper = SearchKeeper(retryExecutor, RETRY_DELAY_MS) { deviceNumber ->
+        Log.d(TAG, "requestAccess(deviceNumber=$deviceNumber)")
+        val handle = requestAccess(context, resultReceiver, deviceStateChangedReceiver, deviceNumber)
+        AutoCloseable { handle.close() }
+    }
 
     private var deviceStateChangedReceiver: IDeviceStateChangeReceiver = IDeviceStateChangeReceiver { state ->
         Log.d(TAG, "Device State Changed ${state.name}")
@@ -38,6 +61,7 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
             device.connectionState = readable
             listener.onDataUpdated(device)
         }
+        if (state == DeviceState.DEAD) keeper.onLost()
     }
 
     private fun readableDeviceState(state: DeviceState): String = when (state) {
@@ -55,6 +79,9 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
             RequestAccessResult.SUCCESS -> {
                 if (pcc != null) {
                     Log.d(TAG, "${pcc.deviceName}: ${deviceState})")
+                    keeper.onConnected(pcc.antDeviceNumber)
+                    // After a reconnect the known device is live again ("Signal lost" would keep it at 0 W).
+                    devices[pcc.antDeviceNumber]?.connectionState = readableDeviceState(deviceState)
                     subscribeToEvents(pcc)
                 }
             }
@@ -63,6 +90,7 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
             }
             else -> {
                 Log.w(TAG, "Ant Device State changed: $deviceState, resultCode: $requestAccessResult")
+                if (requestAccessResult !in noRetryResults) keeper.onLost()
             }
         }
         listener.onDeviceStateChanged(requestAccessResult, deviceState)
@@ -82,13 +110,12 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
     @Synchronized
     override fun startSearch() {
         stopSearch()
-        releaseHandle = requestAccess(context, resultReceiver, deviceStateChangedReceiver)
+        keeper.start()
     }
 
     @Synchronized
     override fun stopSearch() {
-        releaseHandle?.close()
-        releaseHandle = null
+        keeper.stop()
         devices.clear()
     }
 

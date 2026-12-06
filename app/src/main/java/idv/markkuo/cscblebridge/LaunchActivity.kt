@@ -1,15 +1,20 @@
 package idv.markkuo.cscblebridge
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.Menu
 import android.view.View
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import idv.markkuo.cscblebridge.service.MainService
 import idv.markkuo.cscblebridge.service.ant.AntDevice
 import idv.markkuo.cscblebridge.service.ble.BleServiceType
@@ -22,6 +27,29 @@ class LaunchActivity: AppCompatActivity(), MainFragment.ServiceStarter, MainServ
     private var mService: MainService? = null
     private var serviceIntent: Intent? = null
 
+    // Android 12+ (from upstream v1.4.0): Bluetooth and notification permissions are runtime permissions.
+    private val requestPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        if (permissions.all { it.value }) startService()
+    }
+
+    private fun checkPermissionsAndStart() {
+        val permissions = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+            permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = permissions.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) startService() else requestPermissionLauncher.launch(missing.toTypedArray())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_launch)
@@ -33,7 +61,7 @@ class LaunchActivity: AppCompatActivity(), MainFragment.ServiceStarter, MainServ
         menuInflater.inflate(R.menu.main_menu, menu)
         toggleActionView = menu.findItem(R.id.action_toggle_bridge).actionView
         toggleActionView?.setOnClickListener {
-            if (isSearching()) stopService() else startService()
+            if (isSearching()) stopService() else checkPermissionsAndStart()
             updateToggleView()
         }
         updateToggleView()
@@ -52,7 +80,7 @@ class LaunchActivity: AppCompatActivity(), MainFragment.ServiceStarter, MainServ
 
     override fun onResume() {
         super.onResume()
-        startService()
+        checkPermissionsAndStart()
     }
 
     override fun onStop() {
