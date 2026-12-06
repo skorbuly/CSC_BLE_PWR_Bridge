@@ -43,7 +43,7 @@ class BleDataStoreTest {
         store.addSubscriber("phone")
         store.updateData(BleServiceType.CpService, pwr(1, 200))
         store.updateData(BleServiceType.CpService, pwr(2, 300))
-        val callerMap = hashMapOf(BleServiceType.CpService to arrayListOf(1))
+        val callerMap = hashMapOf<BleServiceType, ArrayList<Int>>(BleServiceType.CpService to arrayListOf(1))
         store.setSelected(callerMap)
 
         callerMap[BleServiceType.CpService]!!.add(2)
