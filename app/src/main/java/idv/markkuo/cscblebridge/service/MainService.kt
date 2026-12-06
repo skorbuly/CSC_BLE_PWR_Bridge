@@ -15,6 +15,7 @@ import idv.markkuo.cscblebridge.LaunchActivity
 import idv.markkuo.cscblebridge.R
 import idv.markkuo.cscblebridge.service.ant.AntDevice
 import idv.markkuo.cscblebridge.service.ble.BleServiceType
+import java.util.concurrent.CopyOnWriteArrayList
 
 class MainService : Service() {
 
@@ -36,7 +37,8 @@ class MainService : Service() {
         fun onDevicesUpdated(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<Int>>)
     }
 
-    private val listeners = ArrayList<MainServiceListener>()
+    // Notified from ANT+ callback threads while the UI adds/removes listeners.
+    private val listeners = CopyOnWriteArrayList<MainServiceListener>()
 
     private val bridge = AntToBleBridge()
     val isSearching: Boolean
@@ -47,9 +49,10 @@ class MainService : Service() {
         startServiceInForeground()
         acquireWakeLock()
         bridge.startup(this) {
-            val newDevices = bridge.antDevices.values.toList()
+            val newDevices = bridge.devices()
+            val selected = bridge.selectedDevices()
             listeners.forEach {
-                it.onDevicesUpdated(newDevices, bridge.selectedDevices)
+                it.onDevicesUpdated(newDevices, selected)
             }
         }
         listeners.forEach { it.searching(true) }
@@ -168,10 +171,6 @@ class MainService : Service() {
 
     fun removeListener(serviceListener: MainServiceListener) {
         listeners.remove(serviceListener)
-    }
-
-    fun getConnectedDevices(): HashMap<Int, AntDevice> {
-        return bridge.antDevices
     }
 
     fun deviceSelected(antDevice: AntDevice) {

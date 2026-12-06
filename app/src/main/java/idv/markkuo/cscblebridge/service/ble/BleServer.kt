@@ -12,14 +12,12 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.ParcelUuid
 import android.util.Log
+import idv.markkuo.cscblebridge.service.BridgeOutput
 import idv.markkuo.cscblebridge.service.ant.AntDevice
 import java.util.*
 import java.util.concurrent.Semaphore
-import kotlin.collections.ArrayList
-import kotlin.collections.HashMap
-import kotlin.collections.HashSet
 
-class BleServer {
+class BleServer : BridgeOutput {
     companion object {
         private const val TAG = "BleServer"
         private const val UPDATE_INTERVAL_MS = 1000L
@@ -35,14 +33,14 @@ class BleServer {
     private var pendingReAdvertise = false
     private var bluetoothManager: BluetoothManager? = null
     private var context: Context? = null
+    @Volatile
     private var server: BluetoothGattServer? = null
     private var timer: Timer? = null
-    private val registeredDevices: HashSet<BluetoothDevice> = HashSet()
     private var bluetoothLeAdvertiser: BluetoothLeAdvertiser? = null
-    private val antData = hashMapOf<BleServiceType, ArrayList<AntDevice>>()
     private val servicesToCreate = ArrayList(BleServiceType.serviceTypes)
     private val mutex = Semaphore(1)
-    var selectedDevices = HashMap<BleServiceType, ArrayList<Int>>()
+    // Subscribers, ANT+ data and selection: touched by the ANT+, GATT binder and Timer threads.
+    private val store = BleDataStore<BluetoothDevice>()
 
     fun startServer(context: Context) {
         this.context = context
@@ -70,19 +68,16 @@ class BleServer {
         }
     }
 
-    fun updateData(serviceType: BleServiceType, antDevice: AntDevice) {
-        antData[serviceType]?.let { devices ->
-            val alreadyExists: AntDevice? = devices.firstOrNull { it.deviceId == antDevice.deviceId }
+    override fun updateData(serviceType: BleServiceType, antDevice: AntDevice) {
+        store.updateData(serviceType, antDevice)
+    }
 
-            if (alreadyExists != null) {
-                devices.remove(alreadyExists)
-            }
-            devices.add(antDevice)
+    override fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>) {
+        store.setSelected(selectedDevices)
+    }
 
-            return@updateData
-        }
-
-        antData[serviceType] = arrayListOf(antDevice)
+    override fun stop() {
+        stopServer()
     }
 
     private fun startupInternal(context: Context) {
@@ -97,7 +92,12 @@ class BleServer {
         timer = Timer().apply {
             schedule(object : TimerTask() {
                 override fun run() {
-                    notifyRegisteredDevices()
+                    // An exception escaping a TimerTask kills the Timer for good: BLE output stops.
+                    try {
+                        notifyRegisteredDevices()
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "BLE notify failed", t)
+                    }
                 }
             }, UPDATE_INTERVAL_MS, UPDATE_INTERVAL_MS)
         }
@@ -115,31 +115,22 @@ class BleServer {
     fun notifyRegisteredDevices() {
         // Keep the advertised BLE name in sync with whatever is being broadcast.
         updateAdvertisedName()
-        Log.i(TAG, "Notifying ${registeredDevices.size} registered devices")
-        registeredDevices.forEach { device ->
-            BleServiceType.serviceTypes.forEach { bleService ->
-                val service = server?.getService(bleService.serviceId)
-                if (service != null) {
-                    val antDevices = antData[bleService]
-                    val selectedAntDevices = antDevices?.filter { selectedDevices[bleService]?.contains(it.deviceId) ?: false }
-                    if (selectedAntDevices != null && selectedAntDevices.isNotEmpty()) {
-                        Log.i(TAG, "Notifying ${device.address}(Name:${device.name}) for service ${service.uuid}")
-                        val data = bleService.getBleData(selectedAntDevices)
-                        val measurementCharacteristic: BluetoothGattCharacteristic = service
-                                .getCharacteristic(bleService.measurement)
-                        if (!measurementCharacteristic.setValue(data)) {
-                            Log.w(TAG, "${bleService.measurement} Measurement data isn't set properly!")
-                        }
-                        // false is used to send a notification
-                        server?.notifyCharacteristicChanged(device, measurementCharacteristic, false)
-                    } else {
-                        Log.v(TAG, "Not notifying anything for service ${service.uuid}: no ANT+ device")
-                    }
-                } else {
-                    Log.v(TAG, "Service ${bleService.serviceId} was not found as an installed service")
-                }
+        val gattServer = server ?: return
+        store.forEachNotification({ type, e ->
+            Log.w(TAG, "Cannot build ${type.measurement} data", e)
+        }) { device, bleService, data ->
+            val service = gattServer.getService(bleService.serviceId)
+            if (service == null) {
+                Log.v(TAG, "Service ${bleService.serviceId} was not found as an installed service")
+                return@forEachNotification
             }
-
+            val measurementCharacteristic: BluetoothGattCharacteristic = service
+                    .getCharacteristic(bleService.measurement)
+            if (!measurementCharacteristic.setValue(data)) {
+                Log.w(TAG, "${bleService.measurement} Measurement data isn't set properly!")
+            }
+            // false is used to send a notification
+            gattServer.notifyCharacteristicChanged(device, measurementCharacteristic, false)
         }
     }
 
@@ -214,18 +205,7 @@ class BleServer {
      * Cycling Power selection, then falls back to any other selected device.
      * Returns null when nothing is selected yet.
      */
-    private fun computeAdvertiseName(): String? {
-        val orderedTypes = listOf(
-                BleServiceType.CpService, BleServiceType.CscService,
-                BleServiceType.HrService, BleServiceType.RscService)
-        for (type in orderedTypes) {
-            val ids = selectedDevices[type] ?: continue
-            val device = antData[type]?.firstOrNull { ids.contains(it.deviceId) } ?: continue
-            val mfg = device.manufacturerName ?: "ANT+"
-            return "$mfg ${device.deviceId}".take(MAX_NAME_LENGTH)
-        }
-        return null
-    }
+    private fun computeAdvertiseName(): String? = store.advertiseName(MAX_NAME_LENGTH)
 
     /**
      * Sets the Bluetooth adapter name to match the broadcast device. The name change
@@ -320,11 +300,11 @@ class BleServer {
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (registeredDevices.contains(device)) {
+            if (store.isSubscribed(device)) {
                 if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     Log.i(TAG, "BluetoothDevice DISCONNECTED: " + device.name + " [" + device.address + "]")
                     //Remove device from any active subscriptions
-                    registeredDevices.remove(device)
+                    store.removeSubscriber(device)
                 } else {
                     Log.i(TAG, "onConnectionStateChange() status:$status->$newState, device$device")
                 }
@@ -369,7 +349,7 @@ class BleServer {
                                              descriptor: BluetoothGattDescriptor) {
             if (BleServiceType.CLIENT_CONFIG == descriptor.uuid) {
                 Log.d(TAG, "Config descriptor read")
-                val returnValue: ByteArray = if (registeredDevices.contains(device)) {
+                val returnValue: ByteArray = if (store.isSubscribed(device)) {
                     BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                 } else {
                     BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
@@ -396,10 +376,10 @@ class BleServer {
             if (BleServiceType.CLIENT_CONFIG == descriptor.uuid) {
                 if (Arrays.equals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE, value)) {
                     Log.d(TAG, "Subscribe device to notifications: $device")
-                    registeredDevices.add(device)
+                    store.addSubscriber(device)
                 } else if (Arrays.equals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE, value)) {
                     Log.d(TAG, "Unsubscribe device from notifications: $device")
-                    registeredDevices.remove(device)
+                    store.removeSubscriber(device)
                 }
                 if (responseNeeded) {
                     server!!.sendResponse(device,

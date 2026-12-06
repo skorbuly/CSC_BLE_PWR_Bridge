@@ -6,49 +6,64 @@ import idv.markkuo.cscblebridge.service.ant.AntDevice
  * State shared by the ANT+ callback threads, the GATT binder threads and the BLE
  * notify timer of [BleServer]. Android-free, so it can be unit tested on the JVM.
  *
- * NOTE: this is the logic extracted from BleServer as-is (plain collections, no locking).
+ * Thread safety: every access goes through [lock]; readers work on copies, so no
+ * collection is ever iterated while another thread modifies it. [send] and the
+ * error callback run outside the lock.
  */
 class BleDataStore<S> {
-    private val subscribers = HashSet<S>()
-    private val antData = hashMapOf<BleServiceType, ArrayList<AntDevice>>()
-    private var selected: Map<BleServiceType, List<Int>> = HashMap()
+    private val lock = Any()
+    private val subscribers = LinkedHashSet<S>()
+    private val antData = HashMap<BleServiceType, ArrayList<AntDevice>>()
+    private var selected: Map<BleServiceType, List<Int>> = emptyMap()
 
-    fun addSubscriber(subscriber: S) { subscribers.add(subscriber) }
-    fun removeSubscriber(subscriber: S) { subscribers.remove(subscriber) }
-    fun isSubscribed(subscriber: S): Boolean = subscribers.contains(subscriber)
-    fun clearSubscribers() { subscribers.clear() }
+    fun addSubscriber(subscriber: S) { synchronized(lock) { subscribers.add(subscriber) } }
+    fun removeSubscriber(subscriber: S) { synchronized(lock) { subscribers.remove(subscriber) } }
+    fun isSubscribed(subscriber: S): Boolean = synchronized(lock) { subscribers.contains(subscriber) }
+    fun clearSubscribers() { synchronized(lock) { subscribers.clear() } }
 
     fun updateData(serviceType: BleServiceType, antDevice: AntDevice) {
-        antData[serviceType]?.let { devices ->
-            val alreadyExists: AntDevice? = devices.firstOrNull { it.deviceId == antDevice.deviceId }
-            if (alreadyExists != null) {
-                devices.remove(alreadyExists)
-            }
+        synchronized(lock) {
+            val devices = antData.getOrPut(serviceType) { ArrayList() }
+            devices.removeAll { it.deviceId == antDevice.deviceId }
             devices.add(antDevice)
-            return
         }
-        antData[serviceType] = arrayListOf(antDevice)
     }
 
+    /** Stores a deep copy: the caller may keep changing its own map. */
     fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>) {
-        selected = selectedDevices
+        val copy = selectedDevices.mapValues { it.value.toList() }
+        synchronized(lock) { selected = copy }
     }
 
-    /** Calls [send] for every subscriber and every service with selected data. */
+    /**
+     * Calls [send] for every subscriber and every service with selected data. A service whose
+     * payload cannot be built is skipped and reported to [onError], the others are still sent.
+     */
     fun forEachNotification(onError: (BleServiceType, Exception) -> Unit = { _, _ -> },
                             send: (S, BleServiceType, ByteArray) -> Unit) {
-        subscribers.forEach { subscriber ->
-            BleServiceType.serviceTypes.forEach { type ->
-                val selectedAntDevices = antData[type]?.filter { selected[type]?.contains(it.deviceId) ?: false }
-                if (selectedAntDevices != null && selectedAntDevices.isNotEmpty()) {
-                    type.getBleData(selectedAntDevices)?.let { send(subscriber, type, it) }
+        var subs: List<S> = emptyList()
+        val payloads = LinkedHashMap<BleServiceType, ByteArray>()
+        val errors = ArrayList<Pair<BleServiceType, Exception>>()
+        synchronized(lock) {
+            subs = subscribers.toList()
+            if (subs.isEmpty()) return
+            for (type in BleServiceType.serviceTypes) {
+                val ids = selected[type] ?: continue
+                val devices = antData[type]?.filter { ids.contains(it.deviceId) }
+                if (devices.isNullOrEmpty()) continue
+                try {
+                    type.getBleData(devices)?.let { payloads[type] = it }
+                } catch (e: Exception) {
+                    errors.add(type to e)
                 }
             }
         }
+        errors.forEach { (type, e) -> onError(type, e) }
+        subs.forEach { subscriber -> payloads.forEach { (type, data) -> send(subscriber, type, data) } }
     }
 
     /** "<manufacturer> <deviceId>" of the broadcast device, preferring Cycling Power. */
-    fun advertiseName(maxLength: Int): String? {
+    fun advertiseName(maxLength: Int): String? = synchronized(lock) {
         val orderedTypes = listOf(
                 BleServiceType.CpService, BleServiceType.CscService,
                 BleServiceType.HrService, BleServiceType.RscService)
@@ -56,8 +71,8 @@ class BleDataStore<S> {
             val ids = selected[type] ?: continue
             val device = antData[type]?.firstOrNull { ids.contains(it.deviceId) } ?: continue
             val mfg = device.manufacturerName ?: "ANT+"
-            return "$mfg ${device.deviceId}".take(maxLength)
+            return@synchronized "$mfg ${device.deviceId}".take(maxLength)
         }
-        return null
+        null
     }
 }

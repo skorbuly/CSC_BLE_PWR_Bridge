@@ -10,9 +10,10 @@ import com.dsi.ant.plugins.antplus.pccbase.AntPluginPcc.IDeviceStateChangeReceiv
 import com.dsi.ant.plugins.antplus.pccbase.AntPlusCommonPcc
 import com.dsi.ant.plugins.antplus.pccbase.AntPlusLegacyCommonPcc
 import com.dsi.ant.plugins.antplus.pccbase.PccReleaseHandle
+import idv.markkuo.cscblebridge.service.AntSearch
 import java.util.concurrent.ConcurrentHashMap
 
-abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val context: Context, internal val listener: DeviceManagerListener<Data>) {
+abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val context: Context, internal val listener: DeviceManagerListener<Data>) : AntSearch {
 
     interface DeviceManagerListener<Data> {
         fun onDeviceStateChanged(result: RequestAccessResult, deviceState: DeviceState)
@@ -77,13 +78,17 @@ abstract class AntDeviceConnector<T: AntPluginPcc, Data: AntDevice>(private val 
     abstract fun subscribeToEvents(pcc: T)
     abstract fun init(deviceNumber: Int, deviceName: String): Data
 
-    fun startSearch() {
+    // Synchronized: the bridge may start and stop the same connector from different threads.
+    @Synchronized
+    override fun startSearch() {
         stopSearch()
         releaseHandle = requestAccess(context, resultReceiver, deviceStateChangedReceiver)
     }
 
-    fun stopSearch() {
+    @Synchronized
+    override fun stopSearch() {
         releaseHandle?.close()
+        releaseHandle = null
         devices.clear()
     }
 

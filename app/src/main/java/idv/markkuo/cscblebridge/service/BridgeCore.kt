@@ -2,11 +2,6 @@ package idv.markkuo.cscblebridge.service
 
 import idv.markkuo.cscblebridge.service.ant.AntDevice
 import idv.markkuo.cscblebridge.service.ble.BleServiceType
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 
 /** An ANT+ search/connection (implemented by AntDeviceConnector). */
 interface AntSearch {
@@ -14,7 +9,7 @@ interface AntSearch {
     fun stopSearch()
 }
 
-/** Where the bridged data goes (implemented by BleServer). */
+/** Where the bridged data goes (implemented by BleServer). Must not call back into [BridgeCore]. */
 interface BridgeOutput {
     fun updateData(serviceType: BleServiceType, antDevice: AntDevice)
     fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>)
@@ -30,98 +25,121 @@ interface PreferredDeviceStore {
 /**
  * Lifecycle and device-selection logic of [AntToBleBridge], Android-free.
  *
- * NOTE: this is the logic extracted from AntToBleBridge as-is
- * (@Synchronized + runBlocking semaphore, stop() nulls the callback).
+ * Locking rules (they are what prevents the deadlocks of the old bridge):
+ * - one plain lock guards all state; it is only held for short, non-blocking work;
+ * - ANT+ calls (startSearch/stopSearch, which may deliver callbacks and wait for them),
+ *   [BridgeOutput.stop] and the UI callback are always made outside the lock;
+ * - after stop() every ANT+ callback is ignored, so no orphaned search can be started;
+ *   a search started concurrently with stop() is stopped again ([startTracked]).
  */
 class BridgeCore(private val prefs: PreferredDeviceStore) {
-    private val antConnectors = ArrayList<AntSearch>()
+    private val lock = Any()
+    private val connectors = ArrayList<AntSearch>()
+    private val antDevices = LinkedHashMap<Int, AntDevice>()
+    private val selected = HashMap<BleServiceType, ArrayList<Int>>()
     private var output: BridgeOutput? = null
-    private val antDevices = hashMapOf<Int, AntDevice>()
-    private val selected = hashMapOf<BleServiceType, ArrayList<Int>>()
-    private var serviceCallback: (() -> Unit)? = null
-    private var startCallback: (() -> Unit)? = null
-    private val lock = Semaphore(1)
+    private var callback: (() -> Unit)? = null
 
     @Volatile
     var isSearching = false
         private set
 
-    @Synchronized
-    fun start(output: BridgeOutput, connectors: List<AntSearch>, callback: () -> Unit) {
-        serviceCallback = callback
-        startCallback = callback
+    fun start(output: BridgeOutput, initialConnectors: List<AntSearch>, callback: () -> Unit) {
         stop()
-        isSearching = true
-        antDevices.clear()
-        this.output = output
-        runBlocking {
-            lock.withPermit {
-                antConnectors.addAll(connectors)
-                antConnectors.forEach { it.startSearch() }
-            }
+        synchronized(lock) {
+            antDevices.clear()
+            this.output = output
+            this.callback = callback
+            connectors.addAll(initialConnectors)
+            isSearching = true
+            output.setSelected(selectedCopy())
         }
+        initialConnectors.forEach { startTracked(it) }
     }
-
-    @Synchronized
-    fun onData(data: AntDevice, type: BleServiceType, createConnector: () -> AntSearch) {
-        val isNew = !antDevices.containsKey(data.deviceId)
-        antDevices[data.deviceId] = data
-        output?.updateData(type, data)
-        if (isNew) {
-            val connector = createConnector()
-            runBlocking { lock.withPermit { antConnectors.add(connector) } }
-            connector.startSearch()
-        }
-        val alreadySelected = selected[type]?.any { antDevices[it]?.typeName == data.typeName } ?: false
-        if (!alreadySelected) {
-            val preferred = prefs.get(data.typeName)
-            if (preferred == null || preferred == data.deviceId) {
-                selected.getOrPut(type) { arrayListOf() }.add(data.deviceId)
-                output?.setSelected(selected)
-            }
-        }
-        startCallback?.invoke()
-    }
-
-    fun replaceConnector(isOld: (AntSearch) -> Boolean, create: () -> AntSearch) {
-        runBlocking {
-            lock.withPermit {
-                val old = antConnectors.firstOrNull(isOld) ?: return@withPermit
-                old.stopSearch()
-                antConnectors.remove(old)
-                val replacement = create()
-                antConnectors.add(replacement)
-                replacement.startSearch()
-            }
-        }
-    }
-
-    @Synchronized
-    fun select(data: AntDevice) {
-        val list = selected[data.bleType] ?: arrayListOf()
-        val existing = list.firstOrNull { antDevices[it]?.typeName == data.typeName }
-        if (existing != null) list.remove(existing)
-        list.add(data.deviceId)
-        selected[data.bleType] = list
-        prefs.set(data.typeName, data.deviceId)
-        output?.setSelected(selected)
-        serviceCallback?.invoke()
-    }
-
-    fun devices(): List<AntDevice> = antDevices.values.toList()
-    fun selectedDevices(): Map<BleServiceType, List<Int>> = selected
 
     fun stop() {
-        isSearching = false
-        runBlocking {
-            withContext(Dispatchers.IO) {
-                lock.withPermit {
-                    antConnectors.forEach { it.stopSearch() }
-                    antConnectors.clear()
-                    output?.stop()
-                    serviceCallback = null
+        var toStop: List<AntSearch> = emptyList()
+        var oldOutput: BridgeOutput? = null
+        synchronized(lock) {
+            isSearching = false
+            toStop = connectors.toList()
+            connectors.clear()
+            oldOutput = output
+            output = null
+            callback = null
+        }
+        toStop.forEach { it.stopSearch() }
+        oldOutput?.stop()
+    }
+
+    /** ANT+ data or state update. A device seen for the first time starts one more search. */
+    fun onData(data: AntDevice, type: BleServiceType, createConnector: () -> AntSearch) {
+        var newConnector: AntSearch? = null
+        var cb: (() -> Unit)? = null
+        synchronized(lock) {
+            if (!isSearching) return
+            val isNew = !antDevices.containsKey(data.deviceId)
+            antDevices[data.deviceId] = data
+            output?.updateData(type, data)
+            if (isNew) {
+                newConnector = createConnector().also { connectors.add(it) }
+            }
+            // Auto-select for broadcast. If a device of this exact sensor type is not yet
+            // selected, pick the remembered ("preferred") device when it shows up; if there
+            // is no saved preference, pick the first one seen. When a preference exists for a
+            // different device, wait for it instead of auto-switching to whatever is available.
+            val alreadySelected = selected[type]?.any { antDevices[it]?.typeName == data.typeName } ?: false
+            if (!alreadySelected) {
+                val preferred = prefs.get(data.typeName)
+                if (preferred == null || preferred == data.deviceId) {
+                    selected.getOrPut(type) { ArrayList() }.add(data.deviceId)
+                    output?.setSelected(selectedCopy())
                 }
             }
+            cb = callback
         }
+        newConnector?.let { startTracked(it) }
+        cb?.invoke()
+    }
+
+    /** Replaces the first connector matching [isOld] (combined speed/cadence sensor). */
+    fun replaceConnector(isOld: (AntSearch) -> Boolean, create: () -> AntSearch) {
+        val (old, replacement) = synchronized(lock) {
+            if (!isSearching) return
+            val found = connectors.firstOrNull(isOld) ?: return
+            connectors.remove(found)
+            val created = create()
+            connectors.add(created)
+            found to created
+        }
+        old.stopSearch()
+        startTracked(replacement)
+    }
+
+    /** Manual choice from the UI: replaces the selected device of the same sensor type and is remembered. */
+    fun select(data: AntDevice) {
+        var cb: (() -> Unit)? = null
+        synchronized(lock) {
+            val list = selected.getOrPut(data.bleType) { ArrayList() }
+            val existing = list.firstOrNull { antDevices[it]?.typeName == data.typeName }
+            if (existing != null) list.remove(existing)
+            list.add(data.deviceId)
+            prefs.set(data.typeName, data.deviceId)
+            output?.setSelected(selectedCopy())
+            cb = callback
+        }
+        cb?.invoke()
+    }
+
+    fun devices(): List<AntDevice> = synchronized(lock) { antDevices.values.toList() }
+
+    fun selectedDevices(): Map<BleServiceType, List<Int>> = synchronized(lock) { selectedCopy() }
+
+    private fun selectedCopy(): Map<BleServiceType, List<Int>> = selected.mapValues { it.value.toList() }
+
+    private fun startTracked(connector: AntSearch) {
+        connector.startSearch()
+        val stillWanted = synchronized(lock) { isSearching && connectors.contains(connector) }
+        if (!stillWanted) connector.stopSearch()
     }
 }
