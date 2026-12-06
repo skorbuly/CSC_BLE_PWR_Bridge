@@ -25,10 +25,10 @@ class BridgeCoreTest {
     }
 
     class FakeOutput : BridgeOutput {
-        @Volatile var selected: Map<BleServiceType, List<Int>> = emptyMap()
+        @Volatile var lastSelected: Map<BleServiceType, List<Int>> = emptyMap()
         val stops = AtomicInteger()
         override fun updateData(serviceType: BleServiceType, antDevice: AntDevice) {}
-        override fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>) { selected = selectedDevices }
+        override fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>) { lastSelected = selectedDevices }
         override fun stop() { stops.incrementAndGet() }
     }
 
@@ -60,7 +60,7 @@ class BridgeCoreTest {
         core.start(out, emptyList()) {}
         core.onData(pwr(5), BleServiceType.CpService) { newConnector() }
         core.onData(pwr(6), BleServiceType.CpService) { newConnector() }
-        assertEquals(listOf(5), out.selected[BleServiceType.CpService])
+        assertEquals(listOf(5), out.lastSelected[BleServiceType.CpService])
         assertEquals(listOf(5), core.selectedDevices()[BleServiceType.CpService])
     }
 
@@ -71,9 +71,9 @@ class BridgeCoreTest {
         val out = FakeOutput()
         core.start(out, emptyList()) {}
         core.onData(pwr(5), BleServiceType.CpService) { newConnector() }
-        assertNull(out.selected[BleServiceType.CpService])
+        assertNull(out.lastSelected[BleServiceType.CpService])
         core.onData(pwr(6), BleServiceType.CpService) { newConnector() }
-        assertEquals(listOf(6), out.selected[BleServiceType.CpService])
+        assertEquals(listOf(6), out.lastSelected[BleServiceType.CpService])
     }
 
     @Test
@@ -85,7 +85,7 @@ class BridgeCoreTest {
         core.onData(pwr(5), BleServiceType.CpService) { newConnector() }
         core.onData(pwr(6), BleServiceType.CpService) { newConnector() }
         core.select(pwr(6))
-        assertEquals(listOf(6), out.selected[BleServiceType.CpService])
+        assertEquals(listOf(6), out.lastSelected[BleServiceType.CpService])
         assertEquals(6, prefs.get(pwr(0).typeName))
     }
 
