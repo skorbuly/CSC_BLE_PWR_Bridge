@@ -33,6 +33,15 @@ android {
     }
     namespace 'idv.markkuo.cscblebridge'
 
+    testOptions {
+        unitTests.all {
+            testLogging {
+                events "failed"
+                exceptionFormat "full"
+            }
+        }
+    }
+
 }
 
 dependencies {

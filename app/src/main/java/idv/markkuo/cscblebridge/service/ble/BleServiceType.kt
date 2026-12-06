@@ -12,7 +12,9 @@ import kotlin.experimental.or
  */
 sealed class BleServiceType(val serviceId: UUID, val measurement: UUID, val feature: UUID?) {
     companion object {
-        val serviceTypes = listOf(CscService, RscService, HrService, CpService)
+        // Lazy: an eager list is built while the first touched subclass (e.g. CpService via
+        // AntDevice.PwrDevice) is still initializing, and then holds null for that object.
+        val serviceTypes: List<BleServiceType> by lazy { listOf(CscService, RscService, HrService, CpService) }
         var CLIENT_CONFIG: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 

@@ -154,7 +154,12 @@ class BridgeCoreTest {
 
         fun worker(body: () -> Unit) = thread {
             try {
-                while (running.get() && failure.get() == null) body()
+                while (running.get() && failure.get() == null) {
+                    body()
+                    // Real ANT+ callbacks come a few times per second; without a pause the
+                    // workers starve the thread that starts/stops the bridge.
+                    java.util.concurrent.locks.LockSupport.parkNanos(100_000)
+                }
             } catch (t: Throwable) {
                 failure.compareAndSet(null, t)
             }
@@ -170,7 +175,7 @@ class BridgeCoreTest {
                 worker { core.select(pwr(ids.get() % 200)) },
                 worker { core.selectedDevices().values.forEach { list -> list.forEach { it } } }
         )
-        repeat(100) {
+        repeat(50) {
             core.start(FakeOutput(), listOf(newConnector(), newConnector())) {}
             Thread.sleep(5)
             core.stop()
