@@ -8,6 +8,7 @@ import idv.markkuo.cscblebridge.service.TestDevices.watts
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import idv.markkuo.cscblebridge.service.ant.AntDevice
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -23,13 +24,45 @@ class BleDataStoreTest {
     }
 
     @Test
+    fun subscriptionsAreIndependentPerPhoneAndMeasurement() {
+        val store = BleDataStore<String>()
+        val power = BleServiceType.CpService
+        val pulse = BleServiceType.HrService
+        store.updateData(power, pwr(1))
+        store.updateData(pulse, hr(1))
+        store.setSelected(mapOf(power to listOf(pwr(1).key), pulse to listOf(hr(1).key)))
+        store.addSubscriber("phone", power)
+        store.addSubscriber("phone", pulse)
+        store.addSubscriber("watch", pulse)
+        assertEquals(3, sent(store).size)
+        store.removeSubscriber("phone", pulse)
+        assertTrue(!store.isSubscribed("phone", pulse))
+        assertEquals(setOf("phone" to power, "watch" to pulse), sent(store).map { it.first to it.second }.toSet())
+        store.removeSubscriber("phone")
+        assertEquals("watch", sent(store).single().first)
+    }
+
+    @Test
+    fun combinedSensorKeepsBothMeasurementsAndIndependentSelection() {
+        val store = BleDataStore<String>()
+        val type = BleServiceType.CscService
+        store.addSubscriber("phone", type)
+        store.updateData(type, bsd(7))
+        store.updateData(type, bc(7))
+        store.setSelected(mapOf(type to listOf(bsd(7).key, bc(7).key)))
+        assertEquals(3, sent(store).single().third.first().toInt())
+        store.setSelected(mapOf(type to listOf(bc(7).key)))
+        assertEquals(2, sent(store).single().third.first().toInt())
+    }
+
+    @Test
     fun sendsSelectedPowerToEverySubscriber() {
         val store = BleDataStore<String>()
-        store.addSubscriber("phone")
-        store.addSubscriber("watch")
+        store.addSubscriber("phone", BleServiceType.CpService)
+        store.addSubscriber("watch", BleServiceType.CpService)
         store.updateData(BleServiceType.CpService, pwr(1, 250))
         store.updateData(BleServiceType.CpService, pwr(2, 999))
-        store.setSelected(mapOf(BleServiceType.CpService to listOf(1)))
+        store.setSelected(mapOf(BleServiceType.CpService to listOf(pwr(1).key)))
 
         val out = sent(store)
         assertEquals(setOf("phone", "watch"), out.map { it.first }.toSet())
@@ -40,13 +73,13 @@ class BleDataStoreTest {
     @Test
     fun selectionIsCopiedNotShared() {
         val store = BleDataStore<String>()
-        store.addSubscriber("phone")
+        store.addSubscriber("phone", BleServiceType.CpService)
         store.updateData(BleServiceType.CpService, pwr(1, 200))
         store.updateData(BleServiceType.CpService, pwr(2, 300))
-        val callerMap = hashMapOf<BleServiceType, ArrayList<Int>>(BleServiceType.CpService to arrayListOf(1))
+        val callerMap = hashMapOf<BleServiceType, ArrayList<AntDevice.Key>>(BleServiceType.CpService to arrayListOf(pwr(1).key))
         store.setSelected(callerMap)
 
-        callerMap[BleServiceType.CpService]!!.add(2)
+        callerMap[BleServiceType.CpService]!!.add(pwr(2).key)
 
         assertEquals(listOf(200), sent(store).map { watts(it.third) })
     }
@@ -55,14 +88,15 @@ class BleDataStoreTest {
     @Test
     fun badServiceDataDoesNotStopOtherServices() {
         val store = BleDataStore<String>()
-        store.addSubscriber("phone")
+        store.addSubscriber("phone", BleServiceType.CpService)
+        store.addSubscriber("phone", BleServiceType.CscService)
         store.updateData(BleServiceType.CscService, bsd(1))
         store.updateData(BleServiceType.CscService, bsd(2))
         store.updateData(BleServiceType.CscService, bc(3))
         store.updateData(BleServiceType.CpService, pwr(4, 180))
         store.setSelected(mapOf(
-                BleServiceType.CscService to listOf(1, 2, 3),
-                BleServiceType.CpService to listOf(4)))
+                BleServiceType.CscService to listOf(bsd(1).key, bsd(2).key, bc(3).key),
+                BleServiceType.CpService to listOf(pwr(4).key)))
 
         val errors = ArrayList<BleServiceType>()
         val out = sent(store) { t, _ -> errors.add(t) }
@@ -76,7 +110,7 @@ class BleDataStoreTest {
         val store = BleDataStore<String>()
         store.updateData(BleServiceType.HrService, hr(7))
         store.updateData(BleServiceType.CpService, pwr(12345))
-        store.setSelected(mapOf(BleServiceType.HrService to listOf(7), BleServiceType.CpService to listOf(12345)))
+        store.setSelected(mapOf(BleServiceType.HrService to listOf(hr(7).key), BleServiceType.CpService to listOf(pwr(12345).key)))
         assertEquals("ANT+ 12345", store.advertiseName(26))
     }
 
@@ -88,7 +122,7 @@ class BleDataStoreTest {
     fun concurrentAccessIsSafe() {
         val store = BleDataStore<String>()
         store.updateData(BleServiceType.CpService, pwr(1))
-        store.setSelected(mapOf(BleServiceType.CpService to listOf(1), BleServiceType.HrService to listOf(1001)))
+        store.setSelected(mapOf(BleServiceType.CpService to listOf(pwr(1).key), BleServiceType.HrService to listOf(hr(1001).key)))
         val failure = AtomicReference<Throwable?>(null)
         val done = AtomicBoolean(false)
         val deadline = System.currentTimeMillis() + 3_000
@@ -105,8 +139,8 @@ class BleDataStoreTest {
         val threads = listOf(
                 worker { i -> store.updateData(BleServiceType.CpService, pwr(1 + i % 40, i % 500)) },
                 worker { i -> store.updateData(BleServiceType.HrService, hr(1000 + i % 40)) },
-                worker { i -> if (i % 2 == 0) store.addSubscriber("dev${i % 20}") else store.removeSubscriber("dev${(i - 1) % 20}") },
-                worker { i -> store.setSelected(mapOf(BleServiceType.CpService to listOf(1 + i % 40), BleServiceType.HrService to listOf(1000 + i % 40))) },
+                worker { i -> if (i % 2 == 0) store.addSubscriber("dev${i % 20}", BleServiceType.CpService) else store.removeSubscriber("dev${(i - 1) % 20}") },
+                worker { i -> store.setSelected(mapOf(BleServiceType.CpService to listOf(pwr(1 + i % 40).key), BleServiceType.HrService to listOf(hr(1000 + i % 40).key))) },
                 worker { _ -> store.forEachNotification { _, _, _ -> } },
                 worker { _ -> store.advertiseName(26) }
         )

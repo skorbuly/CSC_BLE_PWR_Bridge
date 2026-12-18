@@ -73,7 +73,7 @@ class BleServer : BridgeOutput {
         store.updateData(serviceType, antDevice)
     }
 
-    override fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>) {
+    override fun setSelected(selectedDevices: Map<BleServiceType, List<AntDevice.Key>>) {
         store.setSelected(selectedDevices)
     }
 
@@ -322,15 +322,7 @@ class BleServer : BridgeOutput {
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (store.isSubscribed(device)) {
-                if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    Log.i(TAG, "BluetoothDevice DISCONNECTED: " + device.name + " [" + device.address + "]")
-                    //Remove device from any active subscriptions
-                    store.removeSubscriber(device)
-                } else {
-                    Log.i(TAG, "onConnectionStateChange() status:$status->$newState, device$device")
-                }
-            }
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) store.removeSubscriber(device)
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
@@ -369,9 +361,10 @@ class BleServer : BridgeOutput {
 
         override fun onDescriptorReadRequest(device: BluetoothDevice, requestId: Int, offset: Int,
                                              descriptor: BluetoothGattDescriptor) {
-            if (BleServiceType.CLIENT_CONFIG == descriptor.uuid) {
+            val type = BleServiceType.serviceTypes.firstOrNull { it.measurement == descriptor.characteristic.uuid }
+            if (type != null && BleServiceType.CLIENT_CONFIG == descriptor.uuid) {
                 Log.d(TAG, "Config descriptor read")
-                val returnValue: ByteArray = if (store.isSubscribed(device)) {
+                val returnValue: ByteArray = if (store.isSubscribed(device, type)) {
                     BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                 } else {
                     BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
@@ -395,13 +388,14 @@ class BleServer : BridgeOutput {
                                               descriptor: BluetoothGattDescriptor,
                                               preparedWrite: Boolean, responseNeeded: Boolean,
                                               offset: Int, value: ByteArray) {
-            if (BleServiceType.CLIENT_CONFIG == descriptor.uuid) {
+            val type = BleServiceType.serviceTypes.firstOrNull { it.measurement == descriptor.characteristic.uuid }
+            if (type != null && BleServiceType.CLIENT_CONFIG == descriptor.uuid) {
                 if (Arrays.equals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE, value)) {
                     Log.d(TAG, "Subscribe device to notifications: $device")
-                    store.addSubscriber(device)
+                    store.addSubscriber(device, type)
                 } else if (Arrays.equals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE, value)) {
                     Log.d(TAG, "Unsubscribe device from notifications: $device")
-                    store.removeSubscriber(device)
+                    store.removeSubscriber(device, type)
                 }
                 if (responseNeeded) {
                     server!!.sendResponse(device,

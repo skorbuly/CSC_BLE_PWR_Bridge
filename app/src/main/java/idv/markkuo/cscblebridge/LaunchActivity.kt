@@ -120,6 +120,8 @@ class LaunchActivity: AppCompatActivity(), MainFragment.ServiceStarter, MainServ
 
     private fun unbind() {
         try {
+            mService?.removeListener(this)
+            mService = null
             unbindService(connection)
         } catch (e: IllegalArgumentException) {
             // Expected if not bound
@@ -135,7 +137,7 @@ class LaunchActivity: AppCompatActivity(), MainFragment.ServiceStarter, MainServ
         runOnUiThread { updateToggleView() }
     }
 
-    override fun onDevicesUpdated(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<Int>>) {
+    override fun onDevicesUpdated(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<AntDevice.Key>>) {
         val mainFragment = mainFragment()
         mainFragment?.setDevices(devices, selectedDevices)
     }

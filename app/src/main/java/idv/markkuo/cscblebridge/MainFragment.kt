@@ -31,7 +31,7 @@ class MainFragment: Fragment() {
     // thread stays responsive to taps (see UI_THROTTLE_MS).
     private val uiHandler = Handler(Looper.getMainLooper())
     @Volatile private var pendingDevices: List<AntDevice>? = null
-    @Volatile private var pendingSelected: Map<BleServiceType, List<Int>>? = null
+    @Volatile private var pendingSelected: Map<BleServiceType, List<AntDevice.Key>>? = null
     @Volatile private var updateScheduled = false
     private val applyUpdate = Runnable {
         updateScheduled = false
@@ -85,7 +85,7 @@ class MainFragment: Fragment() {
         return maxOf(1, (screenWidthDp / cardMinWidthDp).toInt())
     }
 
-    fun setDevices(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<Int>>) {
+    fun setDevices(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<AntDevice.Key>>) {
         // Keep only the latest snapshot and apply it at most once per UI_THROTTLE_MS.
         pendingDevices = devices
         pendingSelected = selectedDevices
@@ -95,9 +95,9 @@ class MainFragment: Fragment() {
         }
     }
 
-    private fun updateBroadcastSummary(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<Int>>) {
+    private fun updateBroadcastSummary(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<AntDevice.Key>>) {
         val broadcastIds = selectedDevices.values.flatten().toHashSet()
-        val broadcasting = devices.filter { broadcastIds.contains(it.deviceId) }
+        val broadcasting = devices.filter { broadcastIds.contains(it.key) }
         broadcastSummaryValue.text = if (broadcasting.isEmpty()) {
             getString(R.string.summary_none)
         } else {

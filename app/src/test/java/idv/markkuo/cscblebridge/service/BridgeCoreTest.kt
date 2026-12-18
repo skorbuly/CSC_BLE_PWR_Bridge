@@ -16,6 +16,15 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class BridgeCoreTest {
+    @Test fun sameNumberDifferentSensors() {
+        val core = BridgeCore(MemPrefs())
+        core.start(FakeOutput(), emptyList()) {}
+        for (sensor in listOf(TestDevices.bc(5), TestDevices.bsd(5))) {
+            core.onData(sensor, sensor.bleType) { newConnector() }
+        }
+        assertEquals(2, core.devices().size)
+        assertEquals(2, created.size)
+    }
 
     class FakeConnector(private val onStop: (() -> Unit)? = null) : AntSearch {
         @Volatile var active = false
@@ -25,10 +34,10 @@ class BridgeCoreTest {
     }
 
     class FakeOutput : BridgeOutput {
-        @Volatile var lastSelected: Map<BleServiceType, List<Int>> = emptyMap()
+        @Volatile var lastSelected: Map<BleServiceType, List<AntDevice.Key>> = emptyMap()
         val stops = AtomicInteger()
         override fun updateData(serviceType: BleServiceType, antDevice: AntDevice) {}
-        override fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>) { lastSelected = selectedDevices }
+        override fun setSelected(selectedDevices: Map<BleServiceType, List<AntDevice.Key>>) { lastSelected = selectedDevices }
         override fun stop() { stops.incrementAndGet() }
     }
 
@@ -60,8 +69,8 @@ class BridgeCoreTest {
         core.start(out, emptyList()) {}
         core.onData(pwr(5), BleServiceType.CpService) { newConnector() }
         core.onData(pwr(6), BleServiceType.CpService) { newConnector() }
-        assertEquals(listOf(5), out.lastSelected[BleServiceType.CpService])
-        assertEquals(listOf(5), core.selectedDevices()[BleServiceType.CpService])
+        assertEquals(listOf(pwr(5).key), out.lastSelected[BleServiceType.CpService])
+        assertEquals(listOf(pwr(5).key), core.selectedDevices()[BleServiceType.CpService])
     }
 
     @Test
@@ -73,7 +82,7 @@ class BridgeCoreTest {
         core.onData(pwr(5), BleServiceType.CpService) { newConnector() }
         assertNull(out.lastSelected[BleServiceType.CpService])
         core.onData(pwr(6), BleServiceType.CpService) { newConnector() }
-        assertEquals(listOf(6), out.lastSelected[BleServiceType.CpService])
+        assertEquals(listOf(pwr(6).key), out.lastSelected[BleServiceType.CpService])
     }
 
     @Test
@@ -85,7 +94,7 @@ class BridgeCoreTest {
         core.onData(pwr(5), BleServiceType.CpService) { newConnector() }
         core.onData(pwr(6), BleServiceType.CpService) { newConnector() }
         core.select(pwr(6))
-        assertEquals(listOf(6), out.lastSelected[BleServiceType.CpService])
+        assertEquals(listOf(pwr(6).key), out.lastSelected[BleServiceType.CpService])
         assertEquals(6, prefs.get(pwr(0).typeName))
     }
 
