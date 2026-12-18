@@ -34,7 +34,7 @@ class MainService : Service() {
 
     interface MainServiceListener {
         fun searching(isSearching: Boolean)
-        fun onDevicesUpdated(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<Int>>)
+        fun onDevicesUpdated(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<AntDevice.Key>>)
     }
 
     // Notified from ANT+ callback threads while the UI adds/removes listeners.
@@ -171,7 +171,7 @@ class MainService : Service() {
     }
 
     fun addListener(serviceListener: MainServiceListener) {
-        listeners.add(serviceListener)
+        listeners.addIfAbsent(serviceListener)
     }
 
     fun removeListener(serviceListener: MainServiceListener) {

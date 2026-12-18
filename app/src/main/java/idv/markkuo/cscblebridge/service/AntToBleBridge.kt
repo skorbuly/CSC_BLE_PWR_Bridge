@@ -45,7 +45,7 @@ class AntToBleBridge {
     fun devices(): List<AntDevice> = core.devices()
 
     /** Snapshot of the broadcast selection. */
-    fun selectedDevices(): Map<BleServiceType, List<Int>> = core.selectedDevices()
+    fun selectedDevices(): Map<BleServiceType, List<AntDevice.Key>> = core.selectedDevices()
 
     @Synchronized
     fun startup(service: Context, callback: () -> Unit) {

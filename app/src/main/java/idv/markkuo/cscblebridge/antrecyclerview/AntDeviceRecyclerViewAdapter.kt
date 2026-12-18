@@ -26,25 +26,25 @@ class AntDeviceRecyclerViewAdapter(private val deviceSelected: (device: AntDevic
 
     // Device the user just tapped, shown as "Switching…" until the selection
     // actually flips to it (optimistic feedback, independent of backend timing).
-    private var switchingDeviceId: Int? = null
+    private var switchingKey: AntDevice.Key? = null
 
     // Wraps the external callback so a tap immediately shows feedback before the
     // (throttled) backend update comes back.
     private val onDeviceTapped: (AntDevice) -> Unit = { device ->
-        switchingDeviceId = device.deviceId
+        switchingKey = device.key
         notifyDataSetChanged()
         deviceSelected(device)
     }
 
-    fun updateDevices(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<Int>>) {
+    fun updateDevices(devices: List<AntDevice>, selectedDevices: Map<BleServiceType, List<AntDevice.Key>>) {
         val broadcastIds = selectedDevices.values.flatten().toHashSet()
-        val broadcasting = devices.filter { broadcastIds.contains(it.deviceId) }
-        val available = devices.filter { !broadcastIds.contains(it.deviceId) }
+        val broadcasting = devices.filter { broadcastIds.contains(it.key) }
+        val available = devices.filter { !broadcastIds.contains(it.key) }
 
         // The switch completed (or the device vanished): clear the pending feedback.
-        switchingDeviceId?.let { id ->
-            if (broadcastIds.contains(id) || devices.none { it.deviceId == id }) {
-                switchingDeviceId = null
+        switchingKey?.let { id ->
+            if (broadcastIds.contains(id) || devices.none { it.key == id }) {
+                switchingKey = null
             }
         }
 
@@ -82,7 +82,7 @@ class AntDeviceRecyclerViewAdapter(private val deviceSelected: (device: AntDevic
         when (val row = rows[position]) {
             is Row.Header -> (holder as HeaderViewHolder).title.setText(row.titleRes)
             is Row.Device -> {
-                val isSwitching = !row.isBroadcasting && row.device.deviceId == switchingDeviceId
+                val isSwitching = !row.isBroadcasting && row.device.key == switchingKey
                 (holder as AntDeviceViewHolder).view.bind(row.device, row.isBroadcasting, isSwitching, onDeviceTapped)
             }
         }

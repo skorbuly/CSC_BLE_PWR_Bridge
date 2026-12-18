@@ -12,7 +12,7 @@ interface AntSearch {
 /** Where the bridged data goes (implemented by BleServer). Must not call back into [BridgeCore]. */
 interface BridgeOutput {
     fun updateData(serviceType: BleServiceType, antDevice: AntDevice)
-    fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>)
+    fun setSelected(selectedDevices: Map<BleServiceType, List<AntDevice.Key>>)
     fun stop()
 }
 
@@ -35,8 +35,8 @@ interface PreferredDeviceStore {
 class BridgeCore(private val prefs: PreferredDeviceStore) {
     private val lock = Any()
     private val connectors = ArrayList<AntSearch>()
-    private val antDevices = LinkedHashMap<Int, AntDevice>()
-    private val selected = HashMap<BleServiceType, ArrayList<Int>>()
+    private val antDevices = LinkedHashMap<AntDevice.Key, AntDevice>()
+    private val selected = HashMap<BleServiceType, ArrayList<AntDevice.Key>>()
     private var output: BridgeOutput? = null
     private var callback: (() -> Unit)? = null
 
@@ -78,8 +78,8 @@ class BridgeCore(private val prefs: PreferredDeviceStore) {
         var cb: (() -> Unit)? = null
         synchronized(lock) {
             if (!isSearching) return
-            val isNew = !antDevices.containsKey(data.deviceId)
-            antDevices[data.deviceId] = data
+            val isNew = !antDevices.containsKey(data.key)
+            antDevices[data.key] = data
             output?.updateData(type, data)
             if (isNew) {
                 newConnector = createConnector().also { connectors.add(it) }
@@ -88,11 +88,11 @@ class BridgeCore(private val prefs: PreferredDeviceStore) {
             // selected, pick the remembered ("preferred") device when it shows up; if there
             // is no saved preference, pick the first one seen. When a preference exists for a
             // different device, wait for it instead of auto-switching to whatever is available.
-            val alreadySelected = selected[type]?.any { antDevices[it]?.typeName == data.typeName } ?: false
+            val alreadySelected = selected[type]?.any { it.typeName == data.typeName } ?: false
             if (!alreadySelected) {
                 val preferred = prefs.get(data.typeName)
                 if (preferred == null || preferred == data.deviceId) {
-                    selected.getOrPut(type) { ArrayList() }.add(data.deviceId)
+                    selected.getOrPut(type) { ArrayList() }.add(data.key)
                     output?.setSelected(selectedCopy())
                 }
             }
@@ -121,9 +121,9 @@ class BridgeCore(private val prefs: PreferredDeviceStore) {
         var cb: (() -> Unit)? = null
         synchronized(lock) {
             val list = selected.getOrPut(data.bleType) { ArrayList() }
-            val existing = list.firstOrNull { antDevices[it]?.typeName == data.typeName }
+            val existing = list.firstOrNull { it.typeName == data.typeName }
             if (existing != null) list.remove(existing)
-            list.add(data.deviceId)
+            list.add(data.key)
             prefs.set(data.typeName, data.deviceId)
             output?.setSelected(selectedCopy())
             cb = callback
@@ -133,9 +133,9 @@ class BridgeCore(private val prefs: PreferredDeviceStore) {
 
     fun devices(): List<AntDevice> = synchronized(lock) { antDevices.values.toList() }
 
-    fun selectedDevices(): Map<BleServiceType, List<Int>> = synchronized(lock) { selectedCopy() }
+    fun selectedDevices(): Map<BleServiceType, List<AntDevice.Key>> = synchronized(lock) { selectedCopy() }
 
-    private fun selectedCopy(): Map<BleServiceType, List<Int>> = selected.mapValues { it.value.toList() }
+    private fun selectedCopy(): Map<BleServiceType, List<AntDevice.Key>> = selected.mapValues { it.value.toList() }
 
     private fun startTracked(connector: AntSearch) {
         connector.startSearch()

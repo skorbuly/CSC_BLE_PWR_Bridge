@@ -4,10 +4,17 @@ import idv.markkuo.cscblebridge.service.ble.BleServiceType
 
 sealed class AntDevice(val deviceId: Int, val deviceName: String, val typeName: String, val bleType: BleServiceType) {
 
+    data class Key(val typeName: String, val number: Int)
+    val key = Key(typeName, deviceId)
+
     // Common device metadata, populated from the ANT+ common data pages when the
     // sensor broadcasts them. They are not part of the data class constructors so the
     // existing init() signatures stay unchanged; they default to "not reported".
     var connectionState: String? = null   // human readable link state (e.g. "Connected", "Searching")
+        set(value) {
+            field = value
+            if (this is PwrDevice && value != "Connected") resetCadence()
+        }
     var manufacturerId: Int = 0           // FIT manufacturer id, 0 = not reported
     var modelNumber: Int = 0
     var hardwareRevision: Int = 0
@@ -82,6 +89,32 @@ sealed class AntDevice(val deviceId: Int, val deviceName: String, val typeName: 
             var lastCrankEventTime: Int,
             var pwrTimestamp: Long
     ) : AntDevice(id, name, "ANT+ Bike Power", BleServiceType.CpService) {
+        private var previousCadenceMs: Long? = null
+        private var fraction = 0.0
+        private var eventTicks = lastCrankEventTime.toDouble()
+
+        internal fun resetCadence() {
+            previousCadenceMs = null
+            fraction = 0.0
+        }
+
+        // Retain completed revolutions across dropouts, never integrate the missing time.
+        fun recordCadence(timestampMs: Long, rpm: Int) {
+            instantaneousCadence = rpm
+            val previous = previousCadenceMs
+            previousCadenceMs = timestampMs
+            if (previous == null || timestampMs - previous !in 0L..3000L || rpm <= 0) {
+                fraction = 0.0
+                return
+            }
+            fraction += rpm * ((timestampMs - previous) / 60000.0)
+            val completed = fraction.toLong()
+            fraction -= completed
+            cumulativeCrankRevolution += completed
+            eventTicks += completed * 60.0 * 1024.0 / rpm
+            lastCrankEventTime = eventTicks.toLong().toInt() and 0xffff
+        }
+
         // Left/right pedal power balance in percent, null = not reported by the meter.
         var pedalBalanceLeft: Int? = null
         var pedalBalanceRight: Int? = null

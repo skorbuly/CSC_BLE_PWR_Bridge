@@ -11,7 +11,7 @@ import idv.markkuo.cscblebridge.service.ant.AntDevice
  * error callback run outside the lock.
  */
 class BleDataStore<S>(
-        private val clock: () -> Long = System::currentTimeMillis,
+        private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
         private val staleAfterMs: Long = STALE_AFTER_MS
 ) {
     companion object {
@@ -21,33 +21,55 @@ class BleDataStore<S>(
     }
 
     private val lock = Any()
-    private val lastSeen = HashMap<Int, Long>()
-    private val subscribers = LinkedHashSet<S>()
+    private val lastSeen = HashMap<AntDevice.Key, Long>()
+    private val powerTimestamps = HashMap<AntDevice.Key, Long>()
+    private val subscribers = LinkedHashMap<S, MutableSet<BleServiceType>>()
     private val antData = HashMap<BleServiceType, ArrayList<AntDevice>>()
-    private var selected: Map<BleServiceType, List<Int>> = emptyMap()
+    private var selected: Map<BleServiceType, List<AntDevice.Key>> = emptyMap()
 
-    fun addSubscriber(subscriber: S) { synchronized(lock) { subscribers.add(subscriber) } }
-    fun removeSubscriber(subscriber: S) { synchronized(lock) { subscribers.remove(subscriber) } }
-    fun isSubscribed(subscriber: S): Boolean = synchronized(lock) { subscribers.contains(subscriber) }
+    fun addSubscriber(subscriber: S, type: BleServiceType) {
+        synchronized(lock) { subscribers.getOrPut(subscriber) { mutableSetOf() }.add(type) }
+    }
+
+    fun removeSubscriber(subscriber: S, type: BleServiceType? = null) {
+        synchronized(lock) {
+            val types = subscribers[subscriber] ?: return
+            if (type != null) types.remove(type)
+            if (type == null || types.isEmpty()) subscribers.remove(subscriber)
+        }
+    }
+
+    fun isSubscribed(subscriber: S, type: BleServiceType): Boolean =
+            synchronized(lock) { subscribers[subscriber]?.contains(type) == true }
+
     fun clearSubscribers() { synchronized(lock) { subscribers.clear() } }
 
     fun updateData(serviceType: BleServiceType, antDevice: AntDevice) {
         synchronized(lock) {
             val devices = antData.getOrPut(serviceType) { ArrayList() }
-            devices.removeAll { it.deviceId == antDevice.deviceId }
+            devices.removeAll { it.key == antDevice.key }
             devices.add(antDevice)
-            lastSeen[antDevice.deviceId] = clock()
+            val key = antDevice.key
+            // Common pages and cadence reuse the mutable device. Only a new power
+            // sample may extend the lifetime of the last watt reading.
+            val fresh = antDevice !is AntDevice.PwrDevice ||
+                    powerTimestamps.put(key, antDevice.pwrTimestamp) != antDevice.pwrTimestamp
+            if (antDevice.connectionState in linkDownStates) {
+                lastSeen.remove(key)
+                return
+            }
+            if (fresh) lastSeen[key] = clock()
         }
     }
 
     /** Stores a deep copy: the caller may keep changing its own map. */
-    fun setSelected(selectedDevices: Map<BleServiceType, List<Int>>) {
+    fun setSelected(selectedDevices: Map<BleServiceType, List<AntDevice.Key>>) {
         val copy = selectedDevices.mapValues { it.value.toList() }
         synchronized(lock) { selected = copy }
     }
 
     /**
-     * Calls [send] for every subscriber and every service with selected data. A service whose
+     * Calls [send] only for subscribed services with selected data. A service whose
      * payload cannot be built is skipped and reported to [onError], the others are still sent.
      *
      * Dropout (no update for [staleAfterMs] or the ANT+ link is down): Cycling Power is sent
@@ -56,16 +78,16 @@ class BleDataStore<S>(
      */
     fun forEachNotification(onError: (BleServiceType, Exception) -> Unit = { _, _ -> },
                             send: (S, BleServiceType, ByteArray) -> Unit) {
-        var subs: List<S> = emptyList()
+        val subs: Map<S, Set<BleServiceType>>
         val payloads = LinkedHashMap<BleServiceType, ByteArray>()
         val errors = ArrayList<Pair<BleServiceType, Exception>>()
         synchronized(lock) {
-            subs = subscribers.toList()
+            subs = subscribers.mapValues { it.value.toSet() }
             if (subs.isEmpty()) return
             val now = clock()
             for (type in BleServiceType.serviceTypes) {
                 val ids = selected[type] ?: continue
-                val devices = antData[type]?.filter { ids.contains(it.deviceId) }
+                val devices = antData[type]?.filter { ids.contains(it.key) }
                         ?.mapNotNull { device ->
                             when {
                                 !isStale(device, now) -> device
@@ -82,11 +104,13 @@ class BleDataStore<S>(
             }
         }
         errors.forEach { (type, e) -> onError(type, e) }
-        subs.forEach { subscriber -> payloads.forEach { (type, data) -> send(subscriber, type, data) } }
+        subs.forEach { (subscriber, types) ->
+            types.forEach { type -> payloads[type]?.let { send(subscriber, type, it) } }
+        }
     }
 
     private fun isStale(device: AntDevice, now: Long): Boolean {
-        val seen = lastSeen[device.deviceId] ?: return true
+        val seen = lastSeen[device.key] ?: return true
         return now - seen > staleAfterMs || device.connectionState in linkDownStates
     }
 
@@ -97,7 +121,7 @@ class BleDataStore<S>(
                 BleServiceType.HrService, BleServiceType.RscService)
         for (type in orderedTypes) {
             val ids = selected[type] ?: continue
-            val device = antData[type]?.firstOrNull { ids.contains(it.deviceId) } ?: continue
+            val device = antData[type]?.firstOrNull { ids.contains(it.key) } ?: continue
             val mfg = device.manufacturerName ?: "ANT+"
             return@synchronized "$mfg ${device.deviceId}".take(maxLength)
         }
